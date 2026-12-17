@@ -37,7 +37,7 @@ The same Worker also runs on [celld](https://celld.dev), a self-hosted runtime f
 
 ## Requirements
 
-- Node.js 26.12.1 and pnpm 12.15.0 (pinned in `package.json`)
+- Node.js 26.15.1 and pnpm 12.15.0 (pinned in `package.json`)
 - Rust 1.99.1 (pinned in `rust-toolchain.toml`), for the checker
 - Docker, to run the checker
 - A model credential, for example an OpenRouter API key
