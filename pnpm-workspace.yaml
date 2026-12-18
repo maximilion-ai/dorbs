@@ -35,7 +35,7 @@ catalog:
   pako: 1.0.11
   tsrs: 0.20.0-ts7.1.0-beta
   vite: npm:@voidzero-dev/vite-plus-core@1.4.0
-  vite-plus: 1.4.0
+  vite-plus: 1.5.1
   vitest: 5.0.5
   zod: 4.6.6
 
