@@ -1,7 +1,7 @@
 import { Workspace } from "@cloudflare/computer";
 import { createGitClient } from "@cloudflare/computer/git";
 import type * as Acp from "@dorbs/protocol/acp";
-import type { JsonRpcNotification, JsonRpcRequest } from "@dorbs/protocol/jsonrpc";
+import type { JsonRpcFrame, JsonRpcNotification, JsonRpcRequest } from "@dorbs/protocol/jsonrpc";
 import { Lifecycle, type LifecycleJobContext } from "agents/lifecycle";
 import { DurableObject } from "cloudflare:workers";
 import * as Config from "effect/Config";
@@ -16,6 +16,7 @@ import { forgetBase, openBase, type Base } from "./base.ts";
 import { keepBase } from "./cloneRepo.ts";
 import { LayeredFs, type OverlayState } from "./layered.ts";
 import type { Loop, LoopHost } from "./Loop.ts";
+import { makeMcp, type AcpMcpServer, type Opened } from "./Mcp.ts";
 import { ModelChoices, ModelProvider, type ModelUnavailable } from "./ModelProvider.ts";
 import { makeOpenCodeLoop } from "./OpenCodeLoop.ts";
 import { makeOutbox } from "./Outbox.ts";
@@ -43,6 +44,7 @@ const ATTACHED_KEY = "acp/attached";
 const PROMPTS_KEY = "acp/prompts";
 const CLONE_KEY = "workspace/clone";
 const OVERLAY_KEY = "workspace/overlay";
+const MCP_KEY = "mcp/opened";
 /** The Lifecycle job that deletes this session once it has been idle for the retention period. */
 const RETIRE = "retire";
 const HOUR_MS = 60 * 60 * 1000;
@@ -142,6 +144,15 @@ export const makeAcpSession = (modelLayer: ModelLayer) =>
     readonly prompts = (): ReadonlyArray<OpenPrompt> =>
       this.ctx.storage.kv.get<ReadonlyArray<OpenPrompt>>(PROMPTS_KEY) ?? [];
 
+    readonly mcp = makeMcp({
+      servers: () => this.ctx.storage.kv.get<SessionRecord>(RECORD_KEY)?.mcpServers ?? [],
+      attached: () => this.ctx.storage.kv.get<ConnectionId>(ATTACHED_KEY),
+      opened: () => this.ctx.storage.kv.get<ReadonlyArray<Opened>>(MCP_KEY) ?? [],
+      saveOpened: (opened) => this.ctx.storage.kv.put(MCP_KEY, opened),
+      send: (connection, message, request) =>
+        this.env.AcpConnection.getByName(connection).send(nameOf(this.ctx), message, request),
+    });
+
     readonly loop: Loop = (() => {
       const host: LoopHost = {
         storage: this.ctx.storage,
@@ -153,6 +164,7 @@ export const makeAcpSession = (modelLayer: ModelLayer) =>
         models: () => this.runtime.runPromise(Effect.service(ModelProvider)),
         workspace: this.workspace,
         tools: this.toolHost,
+        mcp: this.mcp,
         saveRecord: (record) => this.ctx.storage.kv.put(RECORD_KEY, record),
       };
       return this.harness === "opencode" ? makeOpenCodeLoop(host) : makePiLoop(host);
@@ -261,7 +273,10 @@ export const makeAcpSession = (modelLayer: ModelLayer) =>
       saveRecord: (record) =>
         this.ctx.storage.kv.put(RECORD_KEY, { ...record, harness: this.harness }),
       attached: () => this.ctx.storage.kv.get<ConnectionId>(ATTACHED_KEY),
-      attach: (connection) => this.ctx.storage.kv.put(ATTACHED_KEY, connection),
+      attach: (connection) => {
+        this.ctx.storage.kv.put(ATTACHED_KEY, connection);
+        this.mcp.attached(connection);
+      },
       remember: this.history.remember,
       hold: this.history.hold,
       release: this.history.release,
@@ -306,8 +321,9 @@ export const makeAcpSession = (modelLayer: ModelLayer) =>
     async open(
       connection: ConnectionId,
       cwd: string,
+      mcpServers: ReadonlyArray<AcpMcpServer>,
     ): Promise<ReadonlyArray<Acp.SessionConfigOption>> {
-      const configOptions = this.session.open(connection, cwd);
+      const configOptions = this.session.open(connection, cwd, mcpServers);
       await this.touch();
       return configOptions;
     }
@@ -320,5 +336,15 @@ export const makeAcpSession = (modelLayer: ModelLayer) =>
       await this.touch();
       await Effect.runPromise(this.session.receive(connection, frame));
       this.holdEvent();
+    }
+
+    /** The client's response to a request this session sent. */
+    respond(frame: JsonRpcFrame): void {
+      this.mcp.respond(frame);
+    }
+
+    /** The connection closed with requests from this session unanswered. */
+    dropped(connection: ConnectionId): void {
+      this.mcp.dropped(connection);
     }
   };

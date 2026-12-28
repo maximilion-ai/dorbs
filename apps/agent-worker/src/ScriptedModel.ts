@@ -35,10 +35,11 @@ const E2E_TEST =
 export const FAILING_TEST =
   'import { expect, it } from "vitest";\n\nit("counts", () => expect(1).toBe(2));\n';
 
-/** What a script reads of a transcript, whichever harness keeps it: the user's prompts and the model's turns. */
+/** What a script reads of a transcript, whichever harness keeps it: the prompts, the model's turns, tool results. */
 type Said =
   | { readonly role: "user"; readonly text: string }
-  | { readonly role: "assistant" | "tool" };
+  | { readonly role: "tool"; readonly text: string }
+  | { readonly role: "assistant" };
 
 type Step = (
   signal: AbortSignal | undefined,
@@ -70,6 +71,14 @@ const recall: Step = (_signal, said) =>
   fauxAssistantMessage([
     fauxText(
       `Prompts so far: ${said.flatMap((turn) => (turn.role === "user" ? [turn.text] : [])).join(" | ")}.`,
+    ),
+  ]);
+
+/** Says the last tool result, so a test sees what reached the model. */
+const echo: Step = (_signal, said) =>
+  fauxAssistantMessage([
+    fauxText(
+      `The tool said: ${said.flatMap((turn) => (turn.role === "tool" ? [turn.text] : [])).at(-1) ?? ""}`,
     ),
   ]);
 
@@ -305,6 +314,9 @@ const SCRIPTS: Record<string, ReadonlyArray<Step>> = {
     callTool("execute", { code: "await tools.read({ filePath: '.git/config' })" }, "call-execute"),
     say("None of those ran."),
   ],
+  // Tools of the fake t3-code MCP server in test/client.ts.
+  "t3 echo": [callTool("mcp__t3-code__echo", { text: "ping" }, "call-echo"), echo],
+  "t3 hang": [callTool("mcp__t3-code__hang", {}, "call-hang"), echo],
   "e2e push": [
     git("checkout -b dorbs/e2e", "call-checkout"),
     git("add -A", "call-add"),
@@ -331,19 +343,14 @@ const nextStep = (said: ReadonlyArray<Said>): Step => {
 };
 
 const fromPi = (messages: ReadonlyArray<Message>): Said[] =>
-  messages.map((message) =>
-    message.role !== "user"
-      ? { role: message.role === "assistant" ? "assistant" : "tool" }
-      : {
-          role: "user",
-          text:
-            typeof message.content === "string"
-              ? message.content
-              : message.content
-                  .flatMap((part) => (part.type === "text" ? [part.text] : []))
-                  .join(""),
-        },
-  );
+  messages.map((message) => {
+    if (message.role === "assistant") return { role: "assistant" };
+    const text =
+      typeof message.content === "string"
+        ? message.content
+        : message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("");
+    return message.role === "user" ? { role: "user", text } : { role: "tool", text };
+  });
 
 /**
  * Scripts whose answers stream slowly, as a real model's do: each text and thinking block in `parts`, each part sent
@@ -431,6 +438,15 @@ const fromAiSdk = (prompt: LanguageModelV3Prompt): Said[] =>
               .join(""),
           },
         ];
+      case "tool":
+        return message.content.map((part) => ({
+          role: "tool",
+          text:
+            part.type === "tool-result" &&
+            (part.output.type === "text" || part.output.type === "error-text")
+              ? part.output.value
+              : "",
+        }));
       default:
         return [{ role: message.role }];
     }

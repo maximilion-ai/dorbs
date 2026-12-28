@@ -1,6 +1,7 @@
 import type { Workspace } from "@cloudflare/computer";
 import type { LifecycleCapability } from "agents/lifecycle";
 
+import type { Mcp } from "./Mcp.ts";
 import type { ModelProvider } from "./ModelProvider.ts";
 import type { SessionHost, SessionRecord } from "./session.ts";
 import type { ToolHost } from "./tools.ts";
@@ -18,6 +19,8 @@ export type LoopHost = {
   readonly models: () => Promise<ModelProvider["Service"]>;
   readonly workspace: Workspace;
   readonly tools: ToolHost;
+  /** The tools of the MCP servers the client serves over ACP. */
+  readonly mcp: Mcp;
   readonly saveRecord: (record: SessionRecord) => void;
 };
 

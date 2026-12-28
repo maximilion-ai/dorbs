@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { acpServers } from "./Mcp.ts";
 import {
   ConnectionId,
   ErrorCode,
@@ -15,13 +16,14 @@ import {
   toMessage,
 } from "./rpc.ts";
 
-// Advertises loadSession, which replays a session's history; nothing else T3 would act on beyond prompting.
+// Advertises loadSession, which replays a session's history, and MCP over ACP, for which T3 serves its own MCP server.
 const INITIALIZE: Acp.InitializeResponse = {
   protocolVersion: 1,
   agentInfo: { name: "dorbs", version: "0.1.0" },
   agentCapabilities: {
     loadSession: true,
     promptCapabilities: { image: false, audio: false, embeddedContext: false },
+    mcpCapabilities: { acp: true },
   },
   authMethods: [],
 };
@@ -32,10 +34,13 @@ const encodeNewSession = Schema.encodeEffect(Acp.NewSessionResponse);
 
 const sessionOf = Schema.decodeUnknownOption(Schema.Struct({ sessionId: Acp.SessionId }));
 
+/** The key under which a session's request waits for the client's response, its value that session. */
+const REQUEST = "request/";
+
 /**
  * One acp-mux connection: a hibernatable WebSocket carrying JSON-RPC lines. It answers `initialize`, creates
  * sessions on `session/new`, and hands every frame that names a session to that session's AcpSession, which
- * answers through `deliver`.
+ * answers through `deliver`. A session's own requests go out through `send`, and their responses back to it.
  */
 export class AcpConnection extends DurableObject {
   readonly connection = ConnectionId.make(nameOf(this.ctx));
@@ -66,6 +71,14 @@ export class AcpConnection extends DurableObject {
   override async webSocketClose(ws: WebSocket, code: number, reason: string): Promise<void> {
     // workerd leaves the close handshake to us; 1005 and 1006 are reserved and cannot be sent back.
     ws.close(code === 1005 || code === 1006 ? 1000 : code, reason);
+    // The client answers none of the requests it still holds.
+    const waiting = [...this.ctx.storage.kv.list<string>({ prefix: REQUEST })];
+    for (const [key] of waiting) this.ctx.storage.kv.delete(key);
+    await Promise.all(
+      [...new Set(waiting.map(([, session]) => session))].map((session) =>
+        this.env.AcpSession.getByName(session).dropped(this.connection),
+      ),
+    );
   }
 
   /** Sends messages from a session to this connection's client, one WebSocket message each, if the client is still there. */
@@ -75,6 +88,28 @@ export class AcpConnection extends DurableObject {
         if (ws.readyState === WebSocket.OPEN) ws.send(message);
       }
     }
+  }
+
+  /**
+   * Sends one message from `session` to the client and, when it is request `request`, takes the response back to
+   * that session; false when the client is gone.
+   */
+  send(session: string, message: string, request?: string): boolean {
+    const open = this.ctx.getWebSockets().filter((ws) => ws.readyState === WebSocket.OPEN);
+    if (open.length === 0) return false;
+    if (request !== undefined) this.ctx.storage.kv.put(`${REQUEST}${request}`, session);
+    for (const ws of open) ws.send(message);
+    return true;
+  }
+
+  /** A response to a session's request goes to that session; any other is dropped. */
+  private answered(frame: Exclude<JsonRpcFrame, { method: string }>): Effect.Effect<void> {
+    if (typeof frame.id !== "string") return Effect.void;
+    const key = `${REQUEST}${frame.id}`;
+    const session = this.ctx.storage.kv.get<string>(key);
+    if (session === undefined) return Effect.void;
+    this.ctx.storage.kv.delete(key);
+    return Effect.promise(() => this.env.AcpSession.getByName(session).respond(frame));
   }
 
   private readonly requests = new Map<
@@ -87,10 +122,14 @@ export class AcpConnection extends DurableObject {
       (params) =>
         decodeNewSession(params).pipe(
           Effect.mapError(invalidParams),
-          Effect.flatMap(({ cwd }) => {
+          Effect.flatMap(({ cwd, mcpServers }) => {
             const sessionId = crypto.randomUUID();
             return Effect.promise(() =>
-              this.env.AcpSession.getByName(sessionId).open(this.connection, cwd),
+              this.env.AcpSession.getByName(sessionId).open(
+                this.connection,
+                cwd,
+                acpServers(mcpServers),
+              ),
             ).pipe(Effect.map((configOptions) => ({ sessionId, configOptions })));
           }),
           Effect.flatMap((response) => encodeNewSession(response).pipe(Effect.orDie)),
@@ -99,8 +138,7 @@ export class AcpConnection extends DurableObject {
   ]);
 
   private route(frame: JsonRpcFrame, send: (frame: JsonRpcFrame) => void): Effect.Effect<void> {
-    // A response: no session sends requests yet.
-    if (!("method" in frame)) return Effect.void;
+    if (!("method" in frame)) return this.answered(frame);
     const scoped = sessionOf(frame.params);
     if (Option.isSome(scoped)) {
       return Effect.promise(() =>

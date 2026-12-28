@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 
+import { acpServers, type AcpMcpServer } from "./Mcp.ts";
 import {
   ErrorCode,
   invalidParams,
@@ -20,11 +21,13 @@ import { RunOutcome, transition, Turn, TurnEvent, type TurnCommand } from "./Tur
 export type HarnessName = "pi" | "opencode";
 
 /**
- * The session as stored: the client's cwd, the agent loop it runs on, the model picked in T3 if any, and the loop's
- * session once the first prompt made one. Sessions made before the choice of loop have no harness and run on Pi.
+ * The session as stored: the client's cwd, the MCP servers it serves over ACP, the agent loop it runs on, the model
+ * picked in T3 if any, and the loop's session once the first prompt made one. Sessions made before the choice of loop
+ * have no harness and run on Pi.
  */
 export type SessionRecord = {
   readonly cwd: string;
+  readonly mcpServers?: ReadonlyArray<AcpMcpServer>;
   readonly harness?: HarnessName;
   /** A ModelChoice value; the deployment's default when absent. */
   readonly model?: string;
@@ -326,8 +329,10 @@ export const makeSession = (host: SessionHost) => {
   };
 
   const load = Effect.fn("Session.load")(function* (connection: ConnectionId, params: unknown) {
-    yield* decodeLoad(params).pipe(Effect.mapError(invalidParams));
+    const { mcpServers } = yield* decodeLoad(params).pipe(Effect.mapError(invalidParams));
     const record = yield* stored;
+    // The loader's client serves these servers on its own connection.
+    host.saveRecord({ ...record, mcpServers: acpServers(mcpServers) });
     host.attach(connection);
     flush();
     host.replay(connection);
@@ -508,8 +513,12 @@ export const makeSession = (host: SessionHost) => {
   ]);
 
   /** session/new: creates the session the first time, attaches the connection that asked, and offers its models. */
-  const open = (connection: ConnectionId, cwd: string): ReadonlyArray<Acp.SessionConfigOption> => {
-    const record = host.record() ?? { cwd };
+  const open = (
+    connection: ConnectionId,
+    cwd: string,
+    mcpServers: ReadonlyArray<AcpMcpServer>,
+  ): ReadonlyArray<Acp.SessionConfigOption> => {
+    const record = host.record() ?? { cwd, mcpServers };
     if (host.record() === undefined) host.saveRecord(record);
     host.attach(connection);
     return configOptions(record);

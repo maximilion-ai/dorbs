@@ -3,7 +3,7 @@ import { assert, beforeAll, it } from "@effect/vitest";
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 
-import { connect, updates, type Frame } from "./client.ts";
+import { connect, T3_MCP, updates, type Frame } from "./client.ts";
 import { COUNT } from "../src/ScriptedModel.ts";
 import { RESUMED } from "../src/session.ts";
 import type { AcpSession } from "./worker.ts";
@@ -228,4 +228,63 @@ it("reloads a session idle past its eviction with a history longer than a replay
       text: `Prompts so far: ${[...prompts.map(() => "write hello"), "read hello"].join(" | ")}.`,
     },
   });
+});
+
+/** A thrown tool error as the loop reports it: Pi wraps it for the model, OpenCode passes the message. */
+const thrown = (message: string) =>
+  env.HARNESS === "opencode" ? message : `<harness>\n[error] ${message}\n</harness>`;
+
+const toolResult = (updates: ReadonlyArray<any>, toolCallId: string) =>
+  updates.find(
+    (update) => update.sessionUpdate === "tool_call_update" && update.toolCallId === toolCallId,
+  );
+
+it("fails an MCP call whose connection restarted before T3 answered, once the session moves to a new connection", async () => {
+  const first = await connect();
+  const sessionId = await first.newSession(T3_MCP);
+  first.send({ id: 2, method: "session/prompt", params: prompt(sessionId, "t3 hang") });
+  await first.until((frame) => frame.params?.method === "tools/call");
+  await restart(env.AcpConnection.getByName(first.connection));
+
+  const second = await connect();
+  await second.load(1, sessionId, T3_MCP);
+  await second.until((frame) => frame.params?.update?.sessionUpdate === "session_info_update");
+  const failure = "The session moved to another connection before the client answered mcp/message.";
+  assert.deepStrictEqual(toolResult(updates(second.frames), "call-hang"), {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "call-hang",
+    status: "failed",
+    content: [{ type: "content", content: { type: "text", text: thrown(failure) } }],
+  });
+  assert.deepStrictEqual(updates(second.frames).at(-1), ended("end_turn"));
+  assert.deepStrictEqual(second.mcp, [], "the turn called no tool after the move");
+});
+
+it("ends an MCP call whose session restarted before T3 answered, and keeps its MCP connection", async () => {
+  const client = await connect();
+  const sessionId = await client.newSession(T3_MCP);
+  const turn = client.request(2, "session/prompt", prompt(sessionId, "t3 hang"));
+  await client.until((frame) => frame.params?.method === "tools/call");
+  const { woken } = await restartSession(sessionId);
+
+  assert.deepStrictEqual((await turn).result, { stopReason: "end_turn" });
+  assert.isTrue(await woken);
+  const interrupted =
+    env.HARNESS === "opencode"
+      ? "Tool execution interrupted: mcp__t3-code__hang"
+      : "Tool mcp__t3-code__hang was interrupted and may have partially run";
+  assert.deepStrictEqual(toolResult(updates(client.frames), "call-hang"), {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "call-hang",
+    status: "failed",
+    content: [{ type: "content", content: { type: "text", text: thrown(interrupted) } }],
+  });
+  // The restarted session reuses the MCP connection it opened before, rather than opening another.
+  assert.deepStrictEqual(client.mcp, [
+    "mcp/connect",
+    "mcp/message initialize",
+    "mcp/message notifications/initialized",
+    "mcp/message tools/list",
+    "mcp/message tools/call",
+  ]);
 });

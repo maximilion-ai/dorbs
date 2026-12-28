@@ -21,6 +21,7 @@ import type { GitHub } from "./GitHub.ts";
 import type { Change, Clone, TestSelection } from "./Checker.ts";
 import { type BaseStore, cloneRepo } from "./cloneRepo.ts";
 import type { LayeredFs } from "./layered.ts";
+import type { ServedTool } from "./Mcp.ts";
 
 export const WORKSPACE_ROOT = "/workspace";
 
@@ -605,3 +606,32 @@ export const registerTools = (host: ToolHost): ToolRegistration[] =>
 
 export const openCodeTools = (host: ToolHost, keep: KeepDetails): OpenCodeTool[] =>
   TOOLS.map((tool) => tool.openCode(host, keep));
+
+// An MCP tool may act outside the workspace, so Pi does not run an interrupted call again.
+export const registerServedTools = (tools: ReadonlyArray<ServedTool>): ToolRegistration[] =>
+  tools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    // Pi validates a plain JSON Schema as it does a TypeBox one.
+    parameters: tool.parameters as TSchema,
+    replay: "unsafe",
+    outputLimits: OUTPUT_LIMITS,
+    execute: async (args, _api, context) =>
+      text(await tool.call(isJsonObject(args) ? args : {}, context.abortSignal)),
+  }));
+
+export const openCodeServedTools = (tools: ReadonlyArray<ServedTool>): OpenCodeTool[] =>
+  tools.map((tool) => ({
+    name: tool.name,
+    description: tool.description,
+    input: tool.parameters,
+    options: { codemode: false },
+    execute: async (input, context) => {
+      if (!isJsonObject(input)) throw new Error(`${tool.name} takes an object of arguments.`);
+      return {
+        content: (text(await tool.call(input, context.signal)).output ?? [])
+          .map((item) => (item.type === "text" ? item.text : ""))
+          .join(""),
+      };
+    },
+  }));

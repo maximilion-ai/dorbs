@@ -11,7 +11,7 @@ import type { CapabilityStartContext } from "agents/lifecycle";
 import { SYSTEM_PROMPT, type Loop, type LoopHost } from "./Loop.ts";
 import { ModelUnavailable } from "./ModelProvider.ts";
 import { fromLog, NOTHING_STREAMED, startsTurn, toOpenCodeUpdates } from "./openCodeUpdates.ts";
-import { openCodeTools, OUTPUT_LIMITS, WORKSPACE_ROOT } from "./tools.ts";
+import { openCodeServedTools, openCodeTools, OUTPUT_LIMITS, WORKSPACE_ROOT } from "./tools.ts";
 import type { SessionRecord } from "./session.ts";
 import { RunOutcome } from "./Turn.ts";
 
@@ -89,17 +89,31 @@ class OpenCodeOnDemand extends OpenCodeHarness {
   }
 }
 
-/** Our tools in place of every tool OpenCode would offer, its file, shell, web and subagent tools included. */
-const toolsOnly = (tools: ReturnType<typeof openCodeTools>): Plugin.Plugin => ({
+type OpenCodeTools = ReturnType<typeof openCodeTools>;
+
+/** The client's MCP tools as OpenCode offers them, and how to have it take a new list once it runs. */
+type Served = { tools: OpenCodeTools; names: string; reload: (() => Promise<void>) | undefined };
+
+/**
+ * Our tools in place of every tool OpenCode would offer, its file, shell, web and subagent tools included, and the
+ * client's MCP tools after them.
+ */
+const toolsOnly = (tools: OpenCodeTools, served: Served): Plugin.Plugin => ({
   id: "dorbs.tools",
   setup: async (ctx) => {
     const transform = await ctx.tool.transform((editor) => {
       for (const tool of editor.list()) editor.remove(tool.id);
-      for (const tool of tools) editor.add(tool);
+      for (const tool of [...tools, ...served.tools]) editor.add(tool);
     });
-    return () => transform.dispose();
+    served.reload = () => ctx.tool.reload();
+    return () => {
+      served.reload = undefined;
+      return transform.dispose();
+    };
   },
 });
+
+const namesOf = (tools: OpenCodeTools) => tools.map((tool) => tool.name).join("\n");
 
 /**
  * OpenCode as a session's agent loop: an OpenCode session over this object's SQLite, made on the first prompt, with the
@@ -109,6 +123,17 @@ export const makeOpenCodeLoop = (host: LoopHost): Loop => {
   // A write's diff, from the tool that made it to the event that reports it; both run in this isolate.
   const details = new Map<string, unknown>();
   const tools = openCodeTools(host.tools, (toolCallId, value) => details.set(toolCallId, value));
+  // The MCP tools as last listed, so a turn a restart cut off finds them when OpenCode boots to run it on.
+  const known = openCodeServedTools(host.mcp.known());
+  const served: Served = { tools: known, names: namesOf(known), reload: undefined };
+
+  const serve = async () => {
+    const listed = openCodeServedTools(await host.mcp.tools());
+    served.tools = listed;
+    if (namesOf(listed) === served.names) return;
+    served.names = namesOf(listed);
+    await served.reload?.();
+  };
 
   const harness = new OpenCodeOnDemand(
     {
@@ -127,7 +152,7 @@ export const makeOpenCodeLoop = (host: LoopHost): Loop => {
           storage,
           // The bundled model catalog has our model; a refresh would fetch models.opencode.ai on every open.
           models: { fetch: false },
-          plugins: [...openCode.plugins, toolsOnly(tools)],
+          plugins: [...openCode.plugins, toolsOnly(tools, served)],
           config: {
             model: { providerID: openCode.model.providerID, model: openCode.model.id },
             default_agent: AGENT,
@@ -166,6 +191,7 @@ export const makeOpenCodeLoop = (host: LoopHost): Loop => {
   };
 
   const run: Loop["run"] = async (record, prompt, operation, signal, emit) => {
+    await serve();
     const session = harness.session(await openCodeSession(record));
     const settled = Promise.withResolvers<RunOutcome>();
     const stream = await session.events();

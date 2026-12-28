@@ -5,7 +5,7 @@ import { env } from "cloudflare:workers";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 
-import { connect, double, isMint, open, prompt, toolResult, updates } from "./client.ts";
+import { connect, double, isMint, open, prompt, T3_MCP, toolResult, updates } from "./client.ts";
 import { gh } from "../src/gh.ts";
 import * as GitHub from "../src/GitHub.ts";
 import { FAILING_TEST, HELLO, LONG_ANSWER, NEW_FILE, PROXY_CONFIG } from "../src/ScriptedModel.ts";
@@ -21,6 +21,12 @@ const HARNESS = env.HARNESS;
 /** A thrown tool error as the loop reports it: Pi wraps it for the model, OpenCode passes the message. */
 const thrown = (message: string) =>
   HARNESS === "opencode" ? message : `<harness>\n[error] ${message}\n</harness>`;
+
+/** A thrown tool error as the model reads it: Pi gives it the reported text, OpenCode a JSON object. */
+const told = (message: string) =>
+  HARNESS === "opencode"
+    ? JSON.stringify({ error: { type: "unknown", message }, content: [] })
+    : thrown(message);
 
 /** How many tables the agent loop keeps in a session's SQLite. */
 const loopTables = (state: DurableObjectState) =>
@@ -116,7 +122,7 @@ it("refuses a connection without the agent token", async () => {
   assert.deepStrictEqual([missing.status, wrong.status], [401, 401]);
 });
 
-it("answers T3's initialize as an ACP v1 agent that advertises loadSession and nothing else", async () => {
+it("answers T3's initialize as an ACP v1 agent that advertises loadSession and MCP over ACP", async () => {
   const client = await connect();
   client.sendLine(T3_INITIALIZE_LINE);
   const response = await client.until((frame) => frame.id === 1073741824);
@@ -129,6 +135,7 @@ it("answers T3's initialize as an ACP v1 agent that advertises loadSession and n
       agentCapabilities: {
         loadSession: true,
         promptCapabilities: { image: false, audio: false, embeddedContext: false },
+        mcpCapabilities: { acp: true },
       },
       authMethods: [],
     },
@@ -674,6 +681,96 @@ it("refuses a prompt from a connection the session moved away from", async () =>
       message: `Session ${sessionId} is attached to another connection. Send session/load to attach this one.`,
     },
   });
+});
+
+/** What the agent sends T3's MCP bridge to open t3-code and call one of its tools. */
+const OPEN_AND_CALL = [
+  "mcp/connect",
+  "mcp/message initialize",
+  "mcp/message notifications/initialized",
+  "mcp/message tools/list",
+  "mcp/message tools/call",
+];
+
+it("offers the model the tools of T3's MCP server, calls one over mcp/*, and shows the call in the thread", async () => {
+  const client = await connect();
+  const sessionId = await client.newSession(T3_MCP);
+  const response = await client.request(2, "session/prompt", prompt(sessionId, "t3 echo"));
+  assert.deepStrictEqual(response.result, { stopReason: "end_turn" });
+  assert.deepStrictEqual(client.mcp, OPEN_AND_CALL);
+  assert.deepStrictEqual(updates(client.frames), [
+    {
+      sessionUpdate: "tool_call",
+      toolCallId: "call-echo",
+      title: "mcp__t3-code__echo",
+      kind: "other",
+      status: "in_progress",
+      rawInput: { text: "ping" },
+    },
+    {
+      sessionUpdate: "tool_call_update",
+      toolCallId: "call-echo",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "echo: ping" } }],
+    },
+    {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: "The tool said: echo: ping" },
+    },
+  ]);
+});
+
+it("opens T3's MCP server again on the connection that loads the session", async () => {
+  const first = await connect();
+  const sessionId = await first.newSession(T3_MCP);
+  await first.request(2, "session/prompt", prompt(sessionId, "t3 echo"));
+  const second = await connect();
+  await second.load(1, sessionId, T3_MCP);
+  const response = await second.request(2, "session/prompt", prompt(sessionId, "t3 echo"));
+  assert.deepStrictEqual(response.result, { stopReason: "end_turn" });
+  assert.deepStrictEqual([first.mcp, second.mcp], [OPEN_AND_CALL, OPEN_AND_CALL]);
+  assert.deepStrictEqual(updates(second.frames).at(-1), {
+    sessionUpdate: "agent_message_chunk",
+    content: { type: "text", text: "The tool said: echo: ping" },
+  });
+});
+
+it("fails an MCP call whose connection drops before T3 answers it, and the turn runs on", async () => {
+  const first = await connect();
+  const sessionId = await first.newSession(T3_MCP);
+  first.send({ id: 2, method: "session/prompt", params: prompt(sessionId, "t3 hang") });
+  await first.until((frame) => frame.params?.method === "tools/call");
+  await first.close(1000, "nc exited");
+  const second = await connect();
+  await second.load(1, sessionId, T3_MCP);
+  await second.until((frame) => frame.params?.update?.sessionUpdate === "session_info_update");
+  const failure = "The connection closed before the client answered mcp/message.";
+  const thread = updates(second.frames);
+  assert.deepStrictEqual(toolResult(thread, "call-hang"), {
+    sessionUpdate: "tool_call_update",
+    toolCallId: "call-hang",
+    status: "failed",
+    content: [{ type: "content", content: { type: "text", text: thrown(failure) } }],
+  });
+  assert.deepStrictEqual(thread.slice(-2), [
+    {
+      sessionUpdate: "agent_message_chunk",
+      content: { type: "text", text: `The tool said: ${told(failure)}` },
+    },
+    ended("end_turn"),
+  ]);
+  assert.deepStrictEqual(second.mcp, [], "the turn called no tool after the drop");
+});
+
+it("cancels a turn waiting on an MCP call T3 has not answered, and takes the next prompt", async () => {
+  const client = await connect();
+  const sessionId = await client.newSession(T3_MCP);
+  const cancelled = client.request(2, "session/prompt", prompt(sessionId, "t3 hang"));
+  await client.until((frame) => frame.params?.method === "tools/call");
+  client.send({ method: "session/cancel", params: { sessionId } });
+  assert.deepStrictEqual((await cancelled).result, { stopReason: "cancelled" });
+  const next = await client.request(3, "session/prompt", prompt(sessionId, "t3 echo"));
+  assert.deepStrictEqual(next.result, { stopReason: "end_turn" });
 });
 
 it("answers the client's close, so acp-mux can tear down both sides", async () => {

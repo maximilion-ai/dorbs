@@ -70,7 +70,7 @@ const sessionWith = (
     run,
   };
   const session = makeSession(host);
-  const offered = session.open(CLIENT, "/project");
+  const offered = session.open(CLIENT, "/project", []);
   /** Prompts once, then gives the prompt's response and every session/update sent. */
   const prompt = Effect.fn("Test.prompt")(function* (id = 2) {
     yield* session.receive(CLIENT, {

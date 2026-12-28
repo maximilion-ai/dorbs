@@ -12,7 +12,7 @@ import { PiHarness, type PiModel } from "agents/harness/pi";
 import { SYSTEM_PROMPT, type Loop, type LoopHost } from "./Loop.ts";
 import { modelOf } from "./ModelProvider.ts";
 import type { SessionRecord } from "./session.ts";
-import { registerTools, WORKSPACE_ROOT } from "./tools.ts";
+import { registerServedTools, registerTools, WORKSPACE_ROOT } from "./tools.ts";
 import { RunOutcome } from "./Turn.ts";
 import { NOTHING_SENT, toSessionUpdates, type Sent } from "./updates.ts";
 
@@ -53,6 +53,10 @@ export const makePiLoop = (host: LoopHost): Loop => {
     tools: registerTools(host.tools),
     sections: [{ key: "agent", render: () => SYSTEM_PROMPT, tag: false }],
   });
+  // The client's MCP tools as last listed, so a turn a restart cut off finds them before it runs on.
+  const serve = (tools: ReturnType<LoopHost["mcp"]["known"]>) =>
+    registry.install({ name: "mcp", tools: registerServedTools(tools) });
+  serve(host.mcp.known());
 
   /** The events of a turn a restart cut off, watched from before Pi resumes its tasks, so none goes unsent. */
   let rejoined: { readonly operationId: string; readonly stream: AgentEventStream } | undefined;
@@ -95,6 +99,7 @@ export const makePiLoop = (host: LoopHost): Loop => {
 
   const run: Loop["run"] = async (record, prompt, operation, signal, emit) => {
     const operationId = operation.id;
+    serve(await host.mcp.tools());
     const session = await piSession(record);
     const pi = harness.session(session);
     // Opening Pi watches a turn a restart cut off.
